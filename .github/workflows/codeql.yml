@@ -1,7 +1,7 @@
 # CodeQL on every pull request, every push to main and weekly, for every
-# language here that CodeQL reads: Python, Rust, Swift and the workflows
+# language here that CodeQL reads: Python, Rust, Swift, Ruby and the workflows
 # themselves. Results go to code scanning. Required checks: codeql-python,
-# codeql-rust, codeql-swift, codeql-actions.
+# codeql-rust, codeql-swift, codeql-ruby, codeql-actions.
 name: CodeQL
 
 on:
@@ -11,6 +11,12 @@ on:
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: Standard hosted Mac runner pool
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-15-intel, macos-26, macos-26-intel]
 
 permissions:
   contents: read
@@ -22,7 +28,7 @@ concurrency:
 jobs:
   analyze:
     name: codeql-${{ matrix.language }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.language == 'swift' && inputs.macos_runner) || matrix.os }}
     timeout-minutes: 45
     permissions:
       contents: read          # read the code
@@ -33,8 +39,9 @@ jobs:
         include:
           - { language: python, os: ubuntu-latest, build-mode: none }
           - { language: rust, os: ubuntu-latest, build-mode: none }
+          - { language: ruby, os: ubuntu-latest, build-mode: none }
           - { language: actions, os: ubuntu-latest, build-mode: none }
-          - { language: swift, os: macos-15-intel, build-mode: manual }
+          - { language: swift, os: macos-15, build-mode: manual }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

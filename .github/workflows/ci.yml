@@ -10,6 +10,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: Standard hosted Mac runner pool
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-15-intel, macos-26, macos-26-intel]
 
 permissions:
   contents: read
@@ -175,7 +181,7 @@ jobs:
   # failed runner acquisition; preserve every required check and its commands.
   macos:
     name: ${{ matrix.name }}
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
