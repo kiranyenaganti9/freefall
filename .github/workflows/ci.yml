@@ -200,6 +200,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Select preinstalled Mac test toolchain
+        run: sh scripts/ci/macos-toolchain.sh
       - name: Isolated headless test keychain
         run: python3 scripts/ci/macos_keychain.py setup
       - name: Toolchain
@@ -369,6 +371,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Select preinstalled Mac test toolchain
+        run: sh scripts/ci/macos-toolchain.sh
       - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
         with:
           languages: swift

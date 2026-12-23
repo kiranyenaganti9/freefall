@@ -177,3 +177,15 @@ def test_watchdog_stops_child_when_interrupted(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         mod.main()
     proc.terminate.assert_called_once()
+
+
+def test_watchdog_finds_renamed_child_and_ignores_other_trees():
+    mod = load("watch_macos")
+    text = "10 1 05:00 make\n11 10 04:00 swift\n12 11 03:00 renamed-test-host\n99 1 02:00 unrelated\n"
+    assert mod.sample_targets(text, 10) == [("12", "12 11 03:00 renamed-test-host")]
+
+
+def test_watchdog_finds_truncated_and_orphan_test_hosts():
+    mod = load("watch_macos")
+    text = "123 1 05:00 FreefallPackageTe\n124 1 05:00 swiftpm-testing --library fixture\n"
+    assert [pid for pid, _ in mod.sample_targets(text, 10)] == ["123", "124"]

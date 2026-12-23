@@ -63,7 +63,9 @@ dependencies pass an offline Git/YAML check. Dependency changes require review
 in a repository where the API is supported. The full pinned-dependency audits
 still run on forks. The helper uses the Ubuntu runner's standard Ruby/Psych.
 
-Hosted Mac checks run sequentially, followed by Swift CodeQL, to avoid
+Mac CI selects preinstalled Xcode 26.3 when available; other pools must
+provide a Swift 6.2 or newer test runtime. Hosted Mac checks run sequentially,
+followed by Swift CodeQL, to avoid
 competing runner requests. Their disposable test keychain is unlocked for
 headless tests, then the original settings are restored. These helpers refuse
 to change keychains outside GitHub-hosted Mac CI. A separate filtered run
