@@ -62,7 +62,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos, os: macos-26-intel }
           - { name: ubuntu, os: ubuntu-latest }
           - { name: windows, os: windows-latest }
     steps:
@@ -91,7 +90,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos, os: macos-26-intel }
           - { name: ubuntu, os: ubuntu-latest }
           - { name: windows, os: windows-latest }
     defaults:
@@ -173,29 +171,21 @@ jobs:
       - name: AppImage with the bundled brain (built, never uploaded)
         run: clients/linux/packaging/build-appimage.sh
 
-  # macos-latest currently selects ARM64, whose hosted pool failed to acquire
-  # these jobs. Use the standard macOS 26 Intel pool, keeping every check.
-  swift:
-    name: swift
-    runs-on: macos-26-intel
+  # Allocate one Mac check at a time. Parallel hosted Mac requests repeatedly
+  # failed runner acquisition; preserve every required check and its commands.
+  macos:
+    name: ${{ matrix.name }}
+    runs-on: macos-15-intel
     timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Toolchain
-        run: |
-          sw_vers
-          swift --version
-      - name: swift build and swift test
-        run: make ci-swift
-
-  # A clean Mac, the way a user starts: one command, then the doctor. CI only:
-  # it writes the app's settings, so `make ci` never runs it on a dev machine.
-  install:
-    name: install
-    runs-on: macos-26-intel
-    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { name: swift, target: swift }
+          - { name: python-macos, target: python }
+          - { name: rust-macos, target: rust }
+          - { name: install, target: install }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -203,9 +193,30 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+      - name: Rust toolchain (pinned)
+        if: matrix.target == 'rust'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
+      - name: swift build and swift test
+        if: matrix.target == 'swift'
+        run: make ci-swift
+      - name: Tests with coverage (floor on macOS)
+        if: matrix.target == 'python'
+        run: make ci-python
+      - name: Clippy and every client test, end to end with the real brain
+        if: matrix.target == 'rust'
+        run: make ci-rust
+      # A clean Mac install, never run on the owner's interface machine.
       - name: One-command install (brain and Freefall.app, debug build)
+        if: matrix.target == 'install'
         run: scripts/install.sh --debug
       - name: Doctor runs
+        if: matrix.target == 'install'
         run: make doctor
 
   gitleaks:
