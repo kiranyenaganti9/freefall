@@ -34,7 +34,7 @@ jobs:
           - { language: python, os: ubuntu-latest, build-mode: none }
           - { language: rust, os: ubuntu-latest, build-mode: none }
           - { language: actions, os: ubuntu-latest, build-mode: none }
-          - { language: swift, os: macos-latest, build-mode: manual }
+          - { language: swift, os: macos-15-intel, build-mode: manual }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

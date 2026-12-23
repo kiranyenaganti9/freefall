@@ -285,7 +285,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      # The API explicitly rejects forks. This conservative offline check
+      # rejects declaration changes and any new/changed action reference.
+      - name: Review unchanged dependencies in a fork (fail closed)
+        if: github.event.repository.fork
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ruby scripts/ci/test_fork_dependencies.rb
+          ruby scripts/ci/fork_dependencies.rb
       - name: New dependencies with a high or critical advisory, or a license outside the list, fail
+        if: ${{ !github.event.repository.fork }}
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
         with:
           fail-on-severity: high
