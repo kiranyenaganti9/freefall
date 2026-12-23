@@ -257,15 +257,9 @@ ci-swift-lint:
 	@if grep -rnE '@(SwiftUI\.)?State([^A-Za-z0-9_]|$$)' app/Sources app/Tests | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then \
 		echo "bare @State found: use @ViewState instead (#386)"; exit 1; fi
 
-# First-use Apple speech setup can block the main queue for over a minute.
-# Isolate it and wall-clock animation assertions from unrelated parallel suites;
-# all tests still run, and each invocation must succeed.
 ci-swift: ci-swift-lint
 	@if [ "$$(uname -s)" = Darwin ]; then \
-		swift build --package-path app && \
-		app/scripts/test.sh --skip 'SpokenReplyTests|FlightDispatchTests' && \
-		app/scripts/test.sh --filter FlightDispatchTests && \
-		app/scripts/test.sh --filter SpokenReplyTests; \
+		swift build --package-path app && app/scripts/test.sh; \
 	else echo "swift: macOS only, skipped on $$(uname -s)"; fi
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
