@@ -1,7 +1,8 @@
 # The merge gate. Every pull request and every push to main runs the same
 # checks as `make ci` (CONTRIBUTING.md), one job per part, so each job name is
 # a short, stable required check: lint, schema, python-*, rust-*, linux-e2e,
-# swift, install, gitleaks, audit, workflows, leak-scan, dependency-review.
+# swift, install, gitleaks, audit, workflows, leak-scan, dependency-review,
+# codeql-swift.
 # Read-only token, no secrets, no pull_request_target, actions pinned by commit.
 name: CI
 
@@ -199,6 +200,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Isolated headless test keychain
+        run: python3 scripts/ci/macos_keychain.py setup
       - name: Toolchain
         run: |
           sw_vers
@@ -210,7 +213,12 @@ jobs:
           rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
       - name: swift build and swift test
         if: matrix.target == 'swift'
-        run: make ci-swift
+        run: python3 scripts/ci/watch_macos.py make ci-swift
+      - name: Real Keychain round trip in the isolated test keychain
+        if: matrix.target == 'swift'
+        env:
+          FREEFALL_KEYCHAIN_TESTS: "1"
+        run: app/scripts/test.sh --filter KeychainStoreTests
       - name: Tests with coverage (floor on macOS)
         if: matrix.target == 'python'
         run: make ci-python
@@ -224,6 +232,9 @@ jobs:
       - name: Doctor runs
         if: matrix.target == 'install'
         run: make doctor
+      - name: Restore keychain settings
+        if: always()
+        run: python3 scripts/ci/macos_keychain.py cleanup
 
   gitleaks:
     name: gitleaks
@@ -343,3 +354,28 @@ jobs:
           python -I scripts/ci/check_msi.py tables $msi[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+
+  # Wait for all native Mac tests before requesting another scarce Mac runner.
+  codeql-swift:
+    name: codeql-swift
+    needs: macos
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          languages: swift
+          build-mode: manual
+          queries: security-and-quality
+      - name: Build the Swift package
+        run: swift build --package-path app
+      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          category: /language:swift

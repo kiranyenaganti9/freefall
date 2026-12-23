@@ -1,6 +1,7 @@
 # CodeQL on every pull request, every push to main and weekly, for every
 # language here that CodeQL reads: Python, Rust, Swift, Ruby and the workflows
-# themselves. Results go to code scanning. Required checks: codeql-python,
+# themselves. Swift runs after the Mac gate in CI on PRs/pushes, and here
+# on the existing weekly/manual schedule. Results go to code scanning. Required checks: codeql-python,
 # codeql-rust, codeql-swift, codeql-ruby, codeql-actions.
 name: CodeQL
 
@@ -28,7 +29,7 @@ concurrency:
 jobs:
   analyze:
     name: codeql-${{ matrix.language }}
-    runs-on: ${{ (matrix.language == 'swift' && inputs.macos_runner) || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
       contents: read          # read the code
@@ -41,7 +42,6 @@ jobs:
           - { language: rust, os: ubuntu-latest, build-mode: none }
           - { language: ruby, os: ubuntu-latest, build-mode: none }
           - { language: actions, os: ubuntu-latest, build-mode: none }
-          - { language: swift, os: macos-15, build-mode: manual }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -51,9 +51,30 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           queries: security-and-quality
-      - name: Build the Swift package
-        if: matrix.language == 'swift'
-        run: swift build --package-path app
       - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
         with:
           category: /language:${{ matrix.language }}
+
+  # Preserve standalone weekly/manual Swift scanning without a second PR Mac request.
+  swift-standalone:
+    name: codeql-swift-standalone
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          languages: swift
+          build-mode: manual
+          queries: security-and-quality
+      - name: Build the Swift package
+        run: swift build --package-path app
+      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          category: /language:swift
