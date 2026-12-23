@@ -220,10 +220,30 @@ public enum Disclosure {
         }
     }
 
+    /// A manually managed loopback endpoint can be an SSH tunnel to another
+    /// computer. Only an app-managed local endpoint can claim Mac-only data.
+    /// Never display URL credentials, paths or query values in the disclosure.
+    public static func externalBrainRecipient(brainURL: String, autoStartBrain: Bool) -> String? {
+        if autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil { return nil }
+        guard let url = URL(string: brainURL), let host = url.host, !host.isEmpty else {
+            return "the external brain (address not verified)"
+        }
+        let port = url.port.map { ":\($0)" } ?? ""
+        return "the external brain at \(host)\(port)"
+    }
+
+    public static let externalBrainMemory = "Memory is on: recent tasks and preferences are included in requests. The external brain can retain them on its computer."
+
     /// The first-run screen, shown once before any frame is sent. With
     /// `voiceLocal`, speech becomes text on this Mac and the voice is not sent.
     /// With memory on (the default) it also says what memory sends.
-    public static func firstRun(recipients: [String], voiceLocal: Bool = false, memoryOn: Bool = false) -> String {
+    public static func firstRun(recipients: [String], voiceLocal: Bool = false, memoryOn: Bool = false,
+                                externalBrain: String? = nil) -> String {
+        if let externalBrain {
+            let destinations = recipients.contains(externalBrain) ? recipients : [externalBrain] + recipients
+            let base = "Freefall sends your screen, voice and app text to \(list(destinations)) while running. This brain may run on another computer, including through a localhost SSH tunnel. Its operator and configured providers can receive this data. Review its configuration before agreeing."
+            return memoryOn ? base + " " + externalBrainMemory : base
+        }
         guard !recipients.isEmpty else {
             let base = "Freefall reads your screen, your voice and the text of the app you are using on this Mac only, while it is running."
             return memoryOn ? base + " " + memoryLocal : base
