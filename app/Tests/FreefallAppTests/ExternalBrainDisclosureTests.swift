@@ -33,8 +33,8 @@ struct ExternalBrainDisclosureTests {
         let state = onboardingState()
         state.provider = "Demo"
         state.autoStartBrain = false
-        state.brainURL = "wss://user:test-password@laptop.example:9876/v1/session?token=test-secret"
-        #expect(state.shownRecipients.contains { $0.contains("laptop.example:9876") })
+        state.brainURL = "wss://user:test-password@example.com:9876/v1/session?token=test-secret"
+        #expect(state.shownRecipients.contains { $0.contains("example.com:9876") })
         #expect(!state.disclosureText.contains("test-password"))
         #expect(!state.disclosureText.contains("test-secret"))
     }
