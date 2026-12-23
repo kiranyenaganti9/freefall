@@ -223,7 +223,7 @@ jobs:
         run: app/scripts/test.sh --filter KeychainStoreTests
       - name: Tests with coverage (floor on macOS)
         if: matrix.target == 'python'
-        run: make ci-python
+        run: make ci-python PYTEST_ARGS="-p no:cacheprovider --basetemp .scratch/pytest-tmp -x"
       - name: Clippy and every client test, end to end with the real brain
         if: matrix.target == 'rust'
         run: make ci-rust
