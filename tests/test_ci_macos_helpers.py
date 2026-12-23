@@ -142,7 +142,10 @@ def test_watchdog_rejects_unexpected_commands(monkeypatch):
     mod.subprocess.Popen.assert_not_called()
 
 
-def test_watchdog_only_samples_its_test_process(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize(
+    "executable", ["/build/FreefallPackageTests", "/Xcode/usr/bin/swiftpm-testing", "/usr/bin/xctest"]
+)
+def test_watchdog_only_samples_its_test_process(monkeypatch, tmp_path, capsys, executable):
     mod = load("watch_macos")
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     calls = []
@@ -150,7 +153,7 @@ def test_watchdog_only_samples_its_test_process(monkeypatch, tmp_path, capsys):
     def run(args, **kwargs):
         calls.append(args)
         if args[0] == "ps":
-            return Mock(stdout="1 0 10:00 unrelated-process\n123 4 05:00 /build/FreefallPackageTests\n")
+            return Mock(stdout=f"1 0 10:00 unrelated-process\n123 4 05:00 {executable}\n")
         Path(args[-1]).write_text("synthetic diagnostic stack")
         return Mock()
 

@@ -11,10 +11,16 @@ def diagnose():
     print("\nMac CI diagnostic: command still running after five minutes", flush=True)
     result = subprocess.run(["ps", "-axo", "pid=,ppid=,etime=,comm="], capture_output=True, text=True, timeout=15)
     for line in result.stdout.splitlines():
-        if "FreefallPackageTests" not in line:
+        fields = line.split(maxsplit=3)
+        if len(fields) != 4 or Path(fields[3]).name not in {
+            "FreefallPackageTests",
+            "FreefallPackageTests.xctest",
+            "swiftpm-testing",
+            "xctest",
+        }:
             continue
         print(line, flush=True)
-        pid = line.split()[0]
+        pid = fields[0]
         out = Path(os.environ["RUNNER_TEMP"]) / f"freefall-sample-{pid}.txt"
         subprocess.run(["sample", pid, "3", "-file", str(out)], capture_output=True, timeout=15)
         if out.exists():
