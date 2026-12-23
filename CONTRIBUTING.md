@@ -56,6 +56,22 @@ timeout on every job, no `continue-on-error`. A test that cannot pass on
 Windows yet is skipped by name in `tests/conftest.py` with its reason and
 issue, never the whole job.
 
+GitHub's dependency-review API does not support repository forks. Fork CI
+therefore fails closed on dependency declaration changes, unrecognized files,
+or new action references; source and documentation changes with unchanged
+dependencies pass an offline Git/YAML check. Dependency changes require review
+in a repository where the API is supported. The full pinned-dependency audits
+still run on forks. The helper uses the Ubuntu runner's standard Ruby/Psych.
+
+Mac CI selects preinstalled Xcode 26.3 when available; other pools must
+provide a Swift 6.2 or newer test runtime. Hosted Mac checks run sequentially,
+followed by Swift CodeQL, to avoid
+competing runner requests. Their disposable test keychain is unlocked for
+headless tests, then the original settings are restored. These helpers refuse
+to change keychains outside GitHub-hosted Mac CI. A separate filtered run
+checks a real round trip with synthetic Keychain items. A diagnostic wrapper
+emits test-process stacks after five minutes without shortening the job limit.
+
 A test that runs over 2 minutes stops pytest with every thread's traceback
 (`tests/hang_guard.py`), so a hang fails its job fast instead of at the job's
 time limit. A test that needs longer says so with

@@ -13,6 +13,14 @@ set -eu
 # KeychainStore.service still reads and writes a throwaway one.
 export FREEFALL_KEYCHAIN_SERVICE="${FREEFALL_KEYCHAIN_SERVICE:-ai.freefall.tests}"
 cd "$(dirname "$0")/.."
+# First-use Apple speech setup can block the main queue for over a minute.
+# Isolate it and wall-clock animation checks from unrelated parallel suites.
+# Every original test still runs; all three invocations must succeed.
+if [ "$#" -eq 0 ]; then
+  scripts/test.sh --skip 'SpokenReplyTests|FlightDispatchTests'
+  scripts/test.sh --filter FlightDispatchTests
+  exec scripts/test.sh --filter SpokenReplyTests
+fi
 CLT_FW=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 CLT_LIB=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
 if [ -d "$CLT_FW/Testing.framework" ] && ! xcrun --show-sdk-platform-path >/dev/null 2>&1; then

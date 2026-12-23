@@ -572,7 +572,7 @@ final class AppState: ObservableObject {
     /// True only when the connected brain reported that the voice stays on
     /// this Mac: what the disclosure says, and what drops the Live model's
     /// company from the recipients. The setting alone never counts.
-    var voiceStaysLocal: Bool { BrainLaunch.Voice.staysLocal(brainReported: brainReportsVoiceLocal) }
+    var voiceStaysLocal: Bool { externalBrainRecipient == nil && BrainLaunch.Voice.staysLocal(brainReported: brainReportsVoiceLocal) }
 
     /// "Voice stays on this Mac" turned on or off: Live streams the microphone
     /// to its model, so turning it on ends Live; then restart our brain.
@@ -587,12 +587,17 @@ final class AppState: ObservableObject {
     /// Who receives data: the model's company, the Live model's (only while
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
     /// safety check), and whoever the connected brain reported it uses.
+    var externalBrainRecipient: String? {
+        Disclosure.externalBrainRecipient(brainURL: brainURL, autoStartBrain: autoStartBrain)
+    }
+
     func recipients(includeLive: Bool) -> [String] {
-        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
+        let services = Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs,
                               baseURL: { self.brainBaseURL(vendor: $0) })
+        return externalBrainRecipient.map { [$0] + services } ?? services
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
@@ -623,11 +628,19 @@ final class AppState: ObservableObject {
 
     /// Who receives per-app notes (the planner only), named like the disclosure.
     var notesRecipient: String? {
-        Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
+        let service = Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
+        guard let externalBrainRecipient else { return service }
+        return Disclosure.list([externalBrainRecipient] + (service.map { [$0] } ?? []))
+    }
+
+    var memoryDisclosureText: String {
+        if externalBrainRecipient != nil { return Disclosure.externalBrainMemory }
+        return shownRecipients.isEmpty ? Disclosure.memoryLocal : Disclosure.memorySent
     }
 
     var disclosureText: String {
-        Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysLocal, memoryOn: companion.memoryEnabled)
+        Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysLocal, memoryOn: companion.memoryEnabled,
+                            externalBrain: externalBrainRecipient)
     }
 
     /// The app Private mode shares, nil when none is picked.

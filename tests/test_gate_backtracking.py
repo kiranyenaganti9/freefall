@@ -145,19 +145,12 @@ def _sweep(say) -> None:
     say("done")
 
 
-# The sweep takes about 2 minutes on a fast machine and limits each case
-# itself (CASE_S, STALL_S above), so the run's 2 minute limit does not fit it.
-@pytest.mark.timeout_s(900)
-def test_every_deny_pattern_stays_linear_on_adversarial_repeats():
-    child = subprocess.Popen(
-        [sys.executable, __file__],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-    )
+def _collect_sweep(child, budget_s=870.0):
+    """Leave time before the 900 s outer watchdog to report every slow case.
+
+    Cases can keep arriving while a loaded sweep exceeds the total budget;
+    a per-message stall timeout alone never bounds that situation.
+    """
     lines: queue.Queue = queue.Queue()
 
     def read() -> None:
@@ -167,12 +160,20 @@ def test_every_deny_pattern_stays_linear_on_adversarial_repeats():
 
     threading.Thread(target=read, daemon=True).start()
     slow, other, current, ready, finished = [], [], "start", False, False
+    deadline = time.monotonic() + budget_s
     try:
         while not finished:
             try:
-                line = lines.get(timeout=STALL_S if ready else STARTUP_S)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    slow.append(f"{current}: sweep budget exhausted after {budget_s:.0f} s")
+                    break
+                line = lines.get(timeout=min(remaining, STALL_S if ready else STARTUP_S))
             except queue.Empty:
-                wait = f"no answer in {STALL_S:.0f} s (exponential)" if ready else f"not ready in {STARTUP_S:.0f} s"
+                if time.monotonic() >= deadline:
+                    wait = f"sweep budget exhausted after {budget_s:.0f} s"
+                else:
+                    wait = f"no answer in {STALL_S:.0f} s (exponential)" if ready else f"not ready in {STARTUP_S:.0f} s"
                 slow.append(f"{current}: {wait}")
                 break
             if line is None:
@@ -191,9 +192,43 @@ def test_every_deny_pattern_stays_linear_on_adversarial_repeats():
     finally:
         child.kill()
         child.wait()
+    return finished, slow, other, current
+
+
+# Keep the existing 15-minute ceiling and all per-case security assertions.
+@pytest.mark.timeout_s(900)
+def test_every_deny_pattern_stays_linear_on_adversarial_repeats():
+    child = subprocess.Popen(
+        [sys.executable, __file__],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    )
+    finished, slow, other, current = _collect_sweep(child)
     output = "\n".join(other[-30:])
     assert finished or slow, f"the sweep stopped at {current} (exit {child.returncode}):\n{output}"
     assert not slow, "\n".join(slow)
+
+
+def test_a_busy_sweep_reports_its_case_before_the_outer_watchdog():
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; print('ready'); print('case synthetic'); print('slow prior case'); time.sleep(30)",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    finished, slow, _, current = _collect_sweep(child, budget_s=5.0)
+    assert not finished and current == "synthetic"
+    assert slow == ["prior case", "synthetic: sweep budget exhausted after 5 s"]
+    assert child.poll() is not None
 
 
 def test_the_growth_check_still_catches_a_quadratic_search():

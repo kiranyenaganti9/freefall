@@ -1,7 +1,8 @@
 # The merge gate. Every pull request and every push to main runs the same
 # checks as `make ci` (CONTRIBUTING.md), one job per part, so each job name is
 # a short, stable required check: lint, schema, python-*, rust-*, linux-e2e,
-# swift, install, gitleaks, audit, workflows, leak-scan, dependency-review.
+# swift, install, gitleaks, audit, workflows, leak-scan, dependency-review,
+# codeql-swift.
 # Read-only token, no secrets, no pull_request_target, actions pinned by commit.
 name: CI
 
@@ -10,6 +11,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: Standard hosted Mac runner pool
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-15-intel, macos-26, macos-26-intel]
 
 permissions:
   contents: read
@@ -62,7 +69,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos, os: macos-latest }
           - { name: ubuntu, os: ubuntu-latest }
           - { name: windows, os: windows-latest }
     steps:
@@ -91,7 +97,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos, os: macos-latest }
           - { name: ubuntu, os: ubuntu-latest }
           - { name: windows, os: windows-latest }
     defaults:
@@ -173,27 +178,21 @@ jobs:
       - name: AppImage with the bundled brain (built, never uploaded)
         run: clients/linux/packaging/build-appimage.sh
 
-  swift:
-    name: swift
-    runs-on: macos-latest
+  # Allocate one Mac check at a time. Parallel hosted Mac requests repeatedly
+  # failed runner acquisition; preserve every required check and its commands.
+  macos:
+    name: ${{ matrix.name }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Toolchain
-        run: |
-          sw_vers
-          swift --version
-      - name: swift build and swift test
-        run: make ci-swift
-
-  # A clean Mac, the way a user starts: one command, then the doctor. CI only:
-  # it writes the app's settings, so `make ci` never runs it on a dev machine.
-  install:
-    name: install
-    runs-on: macos-latest
-    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { name: swift, target: swift }
+          - { name: python-macos, target: python }
+          - { name: rust-macos, target: rust }
+          - { name: install, target: install }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -201,10 +200,43 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Select preinstalled Mac test toolchain
+        run: sh scripts/ci/macos-toolchain.sh
+      - name: Isolated headless test keychain
+        run: python3 scripts/ci/macos_keychain.py setup
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+      - name: Rust toolchain (pinned)
+        if: matrix.target == 'rust'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
+      - name: swift build and swift test
+        if: matrix.target == 'swift'
+        run: python3 scripts/ci/watch_macos.py make ci-swift
+      - name: Real Keychain round trip in the isolated test keychain
+        if: matrix.target == 'swift'
+        env:
+          FREEFALL_KEYCHAIN_TESTS: "1"
+        run: app/scripts/test.sh --filter KeychainStoreTests
+      - name: Tests with coverage (floor on macOS)
+        if: matrix.target == 'python'
+        run: make ci-python PYTEST_ARGS="-p no:cacheprovider --basetemp .scratch/pytest-tmp -x"
+      - name: Clippy and every client test, end to end with the real brain
+        if: matrix.target == 'rust'
+        run: make ci-rust
+      # A clean Mac install, never run on the owner's interface machine.
       - name: One-command install (brain and Freefall.app, debug build)
+        if: matrix.target == 'install'
         run: scripts/install.sh --debug
       - name: Doctor runs
+        if: matrix.target == 'install'
         run: make doctor
+      - name: Restore keychain settings
+        if: always()
+        run: python3 scripts/ci/macos_keychain.py cleanup
 
   gitleaks:
     name: gitleaks
@@ -272,7 +304,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      # The API explicitly rejects forks. This conservative offline check
+      # rejects declaration changes and any new/changed action reference.
+      - name: Review unchanged dependencies in a fork (fail closed)
+        if: github.event.repository.fork
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ruby scripts/ci/test_fork_dependencies.rb
+          ruby scripts/ci/fork_dependencies.rb
       - name: New dependencies with a high or critical advisory, or a license outside the list, fail
+        if: ${{ !github.event.repository.fork }}
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
         with:
           fail-on-severity: high
@@ -312,3 +356,30 @@ jobs:
           python -I scripts/ci/check_msi.py tables $msi[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+
+  # Wait for all native Mac tests before requesting another scarce Mac runner.
+  codeql-swift:
+    name: codeql-swift
+    needs: macos
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select preinstalled Mac test toolchain
+        run: sh scripts/ci/macos-toolchain.sh
+      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          languages: swift
+          build-mode: manual
+          queries: security-and-quality
+      - name: Build the Swift package
+        run: swift build --package-path app
+      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          category: /language:swift
