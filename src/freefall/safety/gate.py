@@ -2601,7 +2601,12 @@ class SafetyGate:
                 # asyncio.timeout, not wait_for: a turn the brain cancels must
                 # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
                 async with asyncio.timeout(self.timeout_s):
-                    answers = await self.decider.decide([question], text=text, images=images)
+                    # The built-in local checker sees words, not pixels. With a
+                    # named target, assess this action rather than inheriting a
+                    # mild word such as "save" from every step of the task.
+                    # Focus keys keep context; unknown targets do too.
+                    check_text = action if getattr(self.decider, "name", None) == "local" and what and not is_focus_key(cmd) and not risky(context) else text
+                    answers = await self.decider.decide([question], text=check_text, images=images)
                 backend = getattr(self.decider, "name", "decider")
             except MalformedDecision:
                 # It answered, with nothing usable (decide/nemotron.py): like

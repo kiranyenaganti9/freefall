@@ -16,6 +16,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from . import app_inventory
 from ..act.events import sync_held
 from ..app_notes import AppNotes
 from ..audio import local_speech
@@ -45,7 +46,7 @@ from ..typed_text import scrub as scrub_typed
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
-from . import routines
+from . import routines, quick_commands
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
@@ -692,12 +693,14 @@ class Session:
                 fallback=True,
             )
         except SpeechOff:
-            # public #1220: a local planner sends no voice to a hosted service.
+            # The native client can transcribe on-device even when planning
+            # uses hosted ChatGPT. SpeechOff requests that fallback, not a
+            # different planner, a Whisper download, or an API key.
             await self.audio_error(
-                _fit("Pick a speech model in Settings > Voice.", "Voice is off. See Settings."),
-                "Your model runs on this computer, so push to talk does not send your voice to a hosted "
-                "speech service. Pick a speech model on this computer in Settings > Voice, or set stt to "
-                "choose one. Nothing was sent. You can still type.",
+                "Using this Mac's speech recognition.",
+                "The brain's speech service is off. The Mac app can transcribe this recording "
+                "with on-device speech recognition, then send the recognized request to your "
+                "selected planner. If recognition is unavailable, check speech permissions or type your request.",
                 fallback=True,
             )
         except AudioTooLong as exc:
@@ -848,7 +851,14 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
+                scope = d.get("scope")
+                reason = {
+                    "user-input": "Stopped because mouse or keyboard input took control. No action was retried.",
+                    "escape": "Stopped by the stop shortcut.",
+                }.get(scope, "Stopped by the computer-control client.")
+                if self.telemetry:
+                    self.telemetry.event("input_takeover", scope=scope if scope in ("user-input", "escape") else "other")
+                await self.stop(reason=reason)
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -946,6 +956,9 @@ class Session:
             d["outcome"] = "needs_input" if t.id in self.asked else "completed"
         else:
             d["outcome"] = None
+        receipt = getattr(self, "last_receipt", None)
+        if receipt and receipt["task_id"] == t.id:
+            d["receipt"] = dict(receipt)
         return d
 
     async def publish_tasks(self, completed=None, candidate=None):
@@ -1046,6 +1059,8 @@ class Session:
         state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
         if state_hint:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
+        if planning and (inventory_hint := app_inventory.planner_hint(max_chars=800)):
+            b.hints.append(inventory_hint)
         if planning and self.memory:
             hint = memory_hint(self.memory)
             b.hints.append(hint)
@@ -1098,10 +1113,43 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
+    async def quick_command(self, text):
+        kind = quick_commands.match(text)
+        if kind is None:
+            return None
+        result = None
+        if kind == "stop":
+            await self.stop()
+            message = "Stopped. No model call was needed."
+        elif kind == "help":
+            message = "Local shortcuts: /status, /last, /stop, /apps, /help. You can also say Freefall status, Freefall apps, or last result. These shortcuts use no model tokens."
+        elif kind == "apps":
+            message = app_inventory.render_apps()
+        elif kind == "status":
+            active = self.tasks.get(self.current) if self.current else None
+            message = ("Working on: " + active.title[:180]) if active else "Ready. No task is running."
+            message += f" Backend: {self.cfg.provider}. Mode: {self.mode}."
+        else:
+            result = getattr(self, "last_receipt", None)
+            message = quick_commands.receipt_text(result)
+        # Text only: use the existing overlay, never launch speech or a planner.
+        # An active task gets only the companion label, keeping drawings out
+        # of the screen on which it is planning its actions.
+        if self.current is None:
+            await self.emit("ink.draw", shape="text", params=dict(x=24,y=90,w=650,h=180,text=message), ttl_ms=12000)
+        else:
+            await self.label(message[:40])
+        if self.telemetry:
+            self.telemetry.event("local_command", command=kind)
+        return dict(handled=True, command=kind, text=message, receipt=result)
+
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        if key is None and provider is None and decider is None:
+            if (quick := await self.quick_command(text)) is not None:
+                return quick
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1232,8 +1280,15 @@ class Session:
             await self.label("Listening")
             await self.publish_tasks()
 
+    async def terminal_notice(self, text):
+        # Display-only event understood by the installed native client. Unlike
+        # say, this replaces the transcript bubble without synthesizing audio.
+        await self.emit("live.transcript", role="agent", text=text[:600])
+
     async def plan(self, b, t, routine=None):
         candidate = None
+        receipt_started = self.clock.now()
+        terminal = "Task stopped before completion."
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -1259,6 +1314,8 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+            terminal = (result.summary or "Task completed.") if result.status in ("done", "asked") else failure_message(result)
+            self.last_receipt = quick_commands.receipt(t.id, result, self.clock.now()-receipt_started)
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -1291,6 +1348,7 @@ class Session:
                 await self.emit("error", code=result.status, message=message)
         except TimeoutError:
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
+            terminal = message
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
@@ -1305,11 +1363,13 @@ class Session:
             log(f"task {t.id} refused: {acting_code(exc)}")
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
+            terminal = f"Task failed: {error_text(exc)}"[:300]
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
+        await self.terminal_notice(terminal)
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
@@ -1363,6 +1423,8 @@ class Session:
         client acknowledgements as a model's lines; no model is called."""
         b = None
         status = "stopped"
+        terminal = "Instant command stopped before completion."
+        receipt_started = self.clock.now()
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
@@ -1389,6 +1451,7 @@ class Session:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
                 why = self.SCROLL_NOT_SEEN[status]
+                terminal = why
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
@@ -1405,20 +1468,25 @@ class Session:
                     )
                 )
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
+                terminal = "Did not run: " + why
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
+                terminal = "Instant command completed."
         except AgentActing as exc:
+            terminal = str(exc)
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except instant.InstantError as exc:
+            terminal = str(exc)
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             await self.emit("error", code="instant", message=str(exc))
         except TimeoutError:
             status = "timeout"
             message = "Task exceeded its time limit"
+            terminal = message
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             await self.emit("error", code="timeout", message=message)
@@ -1427,14 +1495,20 @@ class Session:
             raise
         except Exception as exc:
             status = "error"
+            terminal = "Task failed: " + error_text(exc)
             await self.task_crashed(t, exc)
         finally:
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
+            self.last_receipt = dict(task_id=t.id,outcome="completed" if status=="done" else status,
+                summary=terminal[:600],
+                seconds=round(self.clock.now()-receipt_started,1),planning_rounds=0,
+                commands=len(b.timings) if b else 0,verification="client_acknowledged" if status=="done" else "not_completed")
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
+        await self.terminal_notice(self.last_receipt["summary"])
 
     def _log_instant(self, kind, status, timings):
         # Omit arguments, client errors and the placeholder model timestamps from raw().
@@ -1671,7 +1745,7 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, reason="Stopped before completion."):
         self.stopping = True
         try:
             cancelled = []
@@ -1683,6 +1757,9 @@ class Session:
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
             self.fresh_after = self.clock.now()
+            if self.current and self.job and not self.job.done():
+                self.tasks.note(reason, self.current)
+                self.last_receipt = dict(task_id=self.current,outcome="stopped",summary=reason,verification="not_completed")
             for job in (self.transcription, self.job):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
@@ -1708,6 +1785,7 @@ class Session:
         if notify:
             await self.label("Paused")
             await self.publish_tasks()
+            await self.terminal_notice(reason + " No task is running.")
 
     async def close(self):
         async with AsyncExitStack() as cleanup:
@@ -1748,6 +1826,10 @@ class Session:
             # MCP: the newest frame may be stale, so nothing is shown, judged or acted on.
             raise ValueError(self.held_message())
         match op:
+            case "quick":
+                if (reply := await self.quick_command(args.get("text"))) is None:
+                    raise ValueError("Unknown local shortcut")
+                return reply
             case "observe":
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
