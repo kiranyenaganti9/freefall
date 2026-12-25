@@ -7,7 +7,10 @@ import Testing
 /// Rendered to buffers with AVSpeechSynthesizer.write, never played.
 /// FREEFALL_REPLY_WAV=<path> also writes the audio to a WAV there, so a
 /// speech-to-text check can compare it with the reply text (README: Voice that stays on your Mac).
-@Suite struct SpokenReplyTests {
+// AVSpeechSynthesizer consults main-thread accessibility/voice services.
+// Keep its creation, rendering and destruction on the main actor so a parallel
+// test releasing another synthesizer cannot wait on a blocked main thread.
+@MainActor @Suite struct SpokenReplyTests {
     static let reply = "I typed hello"
 
     /// Renders `u` and returns (frames, sample rate, peak 0...1).

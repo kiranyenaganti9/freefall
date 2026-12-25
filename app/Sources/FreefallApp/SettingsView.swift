@@ -259,7 +259,7 @@ struct SettingsView: View {
                      : "Only that app's windows are sent; everything else is blacked out, and Freefall reads and acts in that app only.")
                     .font(T.callout).foregroundStyle(P.ink2)
                 if state.companion.memoryEnabled {
-                    Text(state.shownRecipients.isEmpty ? Disclosure.memoryLocal : Disclosure.memorySent)
+                    Text(state.memoryDisclosureText)
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
                 if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty {

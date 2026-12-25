@@ -221,3 +221,11 @@ def test_typed_text_is_unchanged_by_the_spoken_path():
 def test_a_bad_spoken_flag_is_refused(data):
     with pytest.raises(ValueError):
         _receive(data)
+
+
+def test_chatgpt_speech_off_describes_native_fallback_not_local_planner(monkeypatch, capsys):
+    _route(monkeypatch, _Raises(SpeechOff()), downloaded=None)
+    err, _ = _listen(Config(provider="chatgpt:test", stt="off"), monkeypatch)
+    assert err["speech_fallback"] is True
+    assert "on-device speech recognition" in capsys.readouterr().err
+    assert "Your model runs on this computer" not in str(err)

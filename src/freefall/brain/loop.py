@@ -15,7 +15,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import Callable, TextIO, Protocol
+from typing import AsyncIterator, Callable, TextIO, Protocol
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -78,6 +78,8 @@ LET_GO_TIMEOUT_S = 3.0
 # How long after a takeover the run waits for the user to stop typing before
 # the next turn plans on a screen they are changing.
 TAKEOVER_IDLE_S = 1.5
+# How often a turn waiting for the model looks at the kill switch.
+KILL_POLL_S = 0.1
 # What the model is told after the client rejected one of its own lines: the
 # line did not run, and it was not the user who stopped it.
 REJECTED_FEEDBACK = "Your last line was rejected and did not run; re-check the screen before acting."
@@ -456,6 +458,14 @@ QUESTION_TASK = re.compile(
     r"(?:what|what's|whats|which|who|whose|where|why|how|when|is|are|does|do|did|explain|describe|tell me|identify)\b",
     re.IGNORECASE,
 )
+# A pure microphone check needs an answer, not a change to the desktop.
+# Full-match so a compound request such as "hear me and save a file" still
+# has to perform and verify its action.
+AUDIO_CHECK_TASK = re.compile(
+    r"\s*(?:(?:hey|hi|okay|please)[, ]+)?(?:can you hear me|could you hear me|"
+    r"can you hear my voice|is my (?:mic|microphone) working|are you hearing me)[?!. ]*",
+    re.IGNORECASE,
+)
 RETURN_KEYS = frozenset({"return", "enter"})
 
 
@@ -661,7 +671,10 @@ class Brain:
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
+        self._inspect_source: Frame | None = None
+        self._retry_zoom: tuple[Frame, list[Frame]] | None = None
         self.interrupted = asyncio.Event()
+        self._reading: asyncio.Timeout | None = None  # the wait for the model's next chunk
         # Why each pending interrupt was raised, in order: a user takeover, the
         # brain's own stale-plan replan (`_replan_watch`) and a line the client
         # rejected (server/dispatch.py) are recovered differently.
@@ -1343,7 +1356,24 @@ class Brain:
         release that let go of a held mouse button (those run after a stop)."""
         return (self.killswitch.stopped or self.interrupted.is_set()) and not self._releasing
 
-    def _skip_stopped(self, cmd: Command, timing: ActionTiming, held: set[str] | None = None) -> None:
+    async def _start_retry(self, cmd: Command, frame: Frame) -> None:
+        """Prepare a fresh wire attempt before retrying a refused command."""
+
+    def _restore_gate(self, held: set[str], typed_state: tuple[str, bool]) -> None:
+        """Undo finalize's held-key and typed-line tracking for a line that never ran."""
+        if held != self.gate.held:
+            self.gate.held.clear()
+            self.gate.held.update(held)
+        if hasattr(self.gate, "typed_line"):
+            self.gate.typed_line, self.gate.typed_overflow = typed_state
+
+    def _skip_stopped(
+        self,
+        cmd: Command,
+        timing: ActionTiming,
+        held: set[str] | None = None,
+        typed_state: tuple[str, bool] | None = None,
+    ) -> None:
         """The run stopped while this line waited for the gate (the decider,
         or the user's answer): it is not sent. Not a failure or a denial, so
         an interrupt stays an interrupt and does not become a stop. `held` is
@@ -1354,6 +1384,8 @@ class Brain:
             # finalize counted a hold (or a release) that never reached the OS.
             self.gate.held.clear()
             self.gate.held.update(held)
+        if typed_state is not None and hasattr(self.gate, "typed_line"):
+            self.gate.typed_line, self.gate.typed_overflow = typed_state
         if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
             self._turn_actions.pop()  # _repeats recorded a line that never ran
         if cmd.verb in draw.ALL_DRAW_VERBS:
@@ -1659,6 +1691,7 @@ class Brain:
         mouse = cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse"
         hold_at = self._hold_points.pop(id(cmd), None) if mouse and cmd.verb == "hold" else None
         held = set(self.gate.held)  # restored if a stop skips this line after finalize
+        typed_state = (getattr(self.gate, "typed_line", ""), getattr(self.gate, "typed_overflow", False))
         if mouse and cmd.verb == "hold" and hold_at is None:
             # With no known point, a refused release could not move back to
             # where the button went down: refuse the hold instead.
@@ -1714,42 +1747,18 @@ class Brain:
         if self._stopping():
             # Stopped while the gate ran (a decider call, a confirmation):
             # a stopped run sends nothing more.
-            self._skip_stopped(cmd, timing, held)
+            self._skip_stopped(cmd, timing, held, typed_state)
             return
         refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
         if refocus_error:
+            self._restore_gate(held, typed_state)
             res = ExecResult(cmd, error=refocus_error)
         else:
             res = await self.executor.execute(_flagged(cmd, verdict), frame)
-        if res.error and res.error.startswith(SECURE_FIELD) and not verdict.confirmed:
-            # The client found a password field the brain could not name (it
-            # refuses to type there without a yes, and posted nothing). Ask
-            # the user, whatever the confirmations setting, then send the
-            # line again with the yes.
-            self.print(f"  {cmd.raw}: the client says the focused field is or may be a password field, asking first")
-            remember_typed(cmd.args.get("text"), "password")
-            self._log("secure_field_ask", line=cmd.raw)
-            self._secure_focus = True  # Space and Return there ask too
-            verdict = await self._finalize(cmd, Verdict("confirm", SECURE_FOCUS_REASON, force=True))
-            timing.extra["verdict"] = verdict.action
-            if verdict.action == "deny":
-                res = ExecResult(cmd, error=f"denied: {verdict.reason}")
-            elif self._stopping():
-                self._skip_stopped(cmd, timing, held)
-                return
-            elif refocus_error := await self._refocus(cmd):  # the question took time
-                res = ExecResult(cmd, error=refocus_error)
-            elif self._stopping():
-                self._skip_stopped(cmd, timing, held)
-                return
-            elif refocus_error := await self._still_in_front(cmd):
-                res = ExecResult(cmd, error=refocus_error)
-            else:
-                res = await self.executor.execute(_flagged(cmd, verdict), frame)
         if res.error == STOPPED_BEFORE_SEND:
-            self._skip_stopped(cmd, timing, held)  # the sink saw the stop before it posted
+            self._skip_stopped(cmd, timing, held, typed_state)  # the sink saw the stop before it posted
             return
         if verdict.fast and res.error and res.error.startswith(AX_FOCUS_FAILED):
             # The fast path assumed AX focus. The field refused it, and the
@@ -1758,9 +1767,13 @@ class Brain:
             # and the user if it asks), then send it without the flag.
             self.print(f"  {cmd.raw}: AX focus failed, checking it the normal way")
             self._log("fast_path_fallback", line=cmd.raw)
+            self._restore_gate(held, typed_state)
+            await self._start_retry(cmd, frame)
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
             again = await self.gate.assess(cmd, frame, context, allow_fast=False, **(plan or {}))
-            verdict = await self._finalize(cmd, again)
+            verdict = await self._finalize(cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, again), sends))
+            if cmd.verb in ("type", "el_type"):
+                remember_typed(cmd.args.get("text"), typed_kind(verdict.reason))
             timing.extra["verdict"] = verdict.action
             timing.extra["risk_backend"] = verdict.backend
             if verdict.risk is not None:
@@ -1768,19 +1781,53 @@ class Brain:
             if verdict.action == "deny":
                 res = ExecResult(cmd, error=f"denied: {verdict.reason}")
             elif self._stopping():
-                self._skip_stopped(cmd, timing, held)  # stopped during the re-check: no re-send
+                self._skip_stopped(cmd, timing, held, typed_state)  # stopped during the re-check: no re-send
                 return
             elif refocus_error := await self._refocus(cmd):  # the re-check may have asked
+                self._restore_gate(held, typed_state)
                 res = ExecResult(cmd, error=refocus_error)
             elif self._stopping():
-                self._skip_stopped(cmd, timing, held)
+                self._skip_stopped(cmd, timing, held, typed_state)
                 return
             elif refocus_error := await self._still_in_front(cmd):
+                self._restore_gate(held, typed_state)
                 res = ExecResult(cmd, error=refocus_error)
             else:
                 res = await self.executor.execute(_flagged(cmd, verdict), frame)
                 if res.error == STOPPED_BEFORE_SEND:
-                    self._skip_stopped(cmd, timing, held)
+                    self._skip_stopped(cmd, timing, held, typed_state)
+                    return
+        if res.error and res.error.startswith(SECURE_FIELD) and not verdict.confirmed:
+            # The client found a password field the brain could not name (it
+            # refuses to type there without a yes, and posted nothing). Ask
+            # the user, whatever the confirmations setting, then send the
+            # line again with the yes.
+            remember_typed(cmd.args.get("text"), "password")
+            self.print(f"  {cmd.raw}: the client says the focused field is or may be a password field, asking first")
+            self._log("secure_field_ask", line=cmd.raw)
+            self._secure_focus = True  # Space and Return there ask too
+            self._restore_gate(held, typed_state)
+            await self._start_retry(cmd, frame)
+            verdict = await self._finalize(cmd, Verdict("confirm", SECURE_FOCUS_REASON, force=True))
+            timing.extra["verdict"] = verdict.action
+            if verdict.action == "deny":
+                res = ExecResult(cmd, error=f"denied: {verdict.reason}")
+            elif self._stopping():
+                self._skip_stopped(cmd, timing, held, typed_state)
+                return
+            elif refocus_error := await self._refocus(cmd):  # the question took time
+                self._restore_gate(held, typed_state)
+                res = ExecResult(cmd, error=refocus_error)
+            elif self._stopping():
+                self._skip_stopped(cmd, timing, held, typed_state)
+                return
+            elif refocus_error := await self._still_in_front(cmd):
+                self._restore_gate(held, typed_state)
+                res = ExecResult(cmd, error=refocus_error)
+            else:
+                res = await self.executor.execute(_flagged(cmd, verdict), frame)
+                if res.error == STOPPED_BEFORE_SEND:
+                    self._skip_stopped(cmd, timing, held, typed_state)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if moves_focus(cmd):
@@ -1973,6 +2020,7 @@ class Brain:
                 crop = crop.resize((int(crop.width * scale), int(crop.height * scale)))
             buf = BytesIO()
             crop.convert("RGB").save(buf, "JPEG", quality=80)
+            self._inspect_source = frame
             self.extra_images.append(
                 Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
             )
@@ -1999,6 +2047,38 @@ class Brain:
             timing.extra["app_frame_seq"] = f.seq
 
     # ------------------------------------------------------------------- turn
+    async def _next_chunk(self, stream: AsyncIterator[str]) -> str | None:
+        """The reply's next chunk, None at its end, "" when the run stops first
+        (`_stop_watch`): the read is cancelled, which closes the request."""
+        read = asyncio.timeout(None)
+        try:
+            async with read:
+                self._reading = read
+                return await anext(stream)
+        except StopAsyncIteration:
+            return None
+        except Exception:
+            if not read.expired():
+                raise
+            return ""
+        finally:
+            self._reading = None
+
+    async def _stop_watch(self) -> None:
+        """Ends the turn's wait for the model when the run stops. A model can
+        be silent for seconds (reading the screenshot, a slow local server);
+        closing the request makes a local server stop generating, so the next
+        turn does not queue behind a reply nobody reads."""
+        while not (self.interrupted.is_set() or self.killswitch.stopped):
+            # The kill switch is set from other threads, with no event to wait on.
+            try:
+                async with asyncio.timeout(KILL_POLL_S):
+                    await self.interrupted.wait()
+            except TimeoutError:
+                pass
+        if self._reading is not None:
+            self._reading.reschedule(0)
+
     async def _wait_frames(self) -> str | None:
         """While the client holds screen frames, no turn starts: the newest
         frame is from before the hold and may be stale. Once frames flow
@@ -2045,6 +2125,10 @@ class Brain:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
+        # Regenerate zoom labels only if the retry still sees the same frame.
+        retry, self._retry_zoom = self._retry_zoom, None
+        if retry is not None and frame is retry[0]:
+            self.extra_images = retry[1]
         self.draw_budget.new_turn()
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
@@ -2162,6 +2246,7 @@ class Brain:
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        stop_task = asyncio.create_task(self._stop_watch())
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
@@ -2219,7 +2304,7 @@ class Brain:
 
         guard = StreamGuard()
         try:
-            async for raw_chunk in stream:
+            while (raw_chunk := await self._next_chunk(stream)) is not None:
                 now = self.clock.now()
                 if self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
@@ -2289,6 +2374,7 @@ class Brain:
             stopped = True  # close the model stream below
             raise
         finally:
+            stop_task.cancel()
             if replan_task:
                 replan_task.cancel()
             aclose = getattr(stream, "aclose", None)
@@ -2320,7 +2406,7 @@ class Brain:
                 f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. "
                 "Look at the new screenshot and plan from there."
             )
-        if n_cmds == 0 and not cut and not skipped:
+        if n_cmds == 0 and not cut and not skipped and not stopped:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -2515,6 +2601,8 @@ class Brain:
             return False
         task = getattr(self, "task", "") or ""
         if show_task(task):
+            return False
+        if AUDIO_CHECK_TASK.fullmatch(task) and (self._spoke or self._answered):
             return False
         if self._draw_refused and self._answered:
             # After a refusal the model said, with answer, that the task only
@@ -2936,6 +3024,7 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         turn = 0
+        self._retry_zoom = None
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
         while turn < self.cfg.max_turns:
@@ -2987,6 +3076,9 @@ class Brain:
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)
+            # _turn consumes inspect crops before the provider can fail.
+            source, self._inspect_source = self._inspect_source, None
+            zooms = self.extra_images
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -3016,6 +3108,8 @@ class Brain:
                     # this turn ran, so planning it once more is safe. Once
                     # per turn; a second failure ends the run below.
                     reread = True
+                    if source is not None and zooms:
+                        self._retry_zoom = (source, zooms)
                     self.print(f"model reply unreadable ({error_text(exc, limit=200)}); planning this turn once more")
                     self._log("turn_retry", turn=turn, error=error_text(exc, limit=500))
                     self.feedback.append(

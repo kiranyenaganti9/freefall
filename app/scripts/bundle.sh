@@ -120,6 +120,12 @@ make_app() {
     cp ../src/freefall/model_picks.json "$app/Contents/Resources/model_picks.json"
   fi
   printf 'APPL????' > "$app/Contents/PkgInfo"
+  # Finder/file-provider folders can attach FinderInfo to a new .app folder.
+  # codesign rejects it even though the compiled contents are valid. Remove
+  # only this generated bundle's Finder metadata; keep other attributes.
+  if xattr "$app" | grep -qx 'com.apple.FinderInfo'; then
+    xattr -d com.apple.FinderInfo "$app"
+  fi
   if [ -n "$SIGN_ID" ]; then
     sign --force --options runtime "$TIMESTAMP" --entitlements "$ents" --sign "$SIGN_ID" "$app"
   else

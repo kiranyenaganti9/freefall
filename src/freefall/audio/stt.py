@@ -32,6 +32,7 @@ import httpx
 
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
+from ..providers.gemini import default_thinking, output_budget
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
 LOCAL_VENDOR = "whisper-local"
@@ -170,6 +171,7 @@ class GeminiTranscription:
         self.base_url = base_url
         self.language = normalize_language(language)
         self.last_ms = 0.0
+        self.thinking = default_thinking(self.model)
 
     @property
     def prompt(self) -> str:
@@ -185,6 +187,9 @@ class GeminiTranscription:
         if self.key_missing:
             raise MissingSTTKey(self.name)
         audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
+        gen = {"temperature": 0.0, "maxOutputTokens": output_budget(256, self.thinking)}
+        if self.thinking:
+            gen["thinkingConfig"] = dict(self.thinking)
         payload = {
             "contents": [
                 {
@@ -195,15 +200,25 @@ class GeminiTranscription:
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+            "generationConfig": gen,
         }
         t0 = time.perf_counter()
-        resp = await client(self.base_url).post(
-            f"{self.base_url}/models/{self.model}:generateContent",
-            headers={"x-goog-api-key": self._key, "content-type": "application/json"},
-            json=payload,
-            timeout=httpx.Timeout(30.0),
-        )
+        retried = False
+        for attempt in range(2):
+            resp = await client(self.base_url).post(
+                f"{self.base_url}/models/{self.model}:generateContent",
+                headers={"x-goog-api-key": self._key, "content-type": "application/json"},
+                json=payload,
+                timeout=httpx.Timeout(30.0),
+            )
+            if attempt == 0 and resp.status_code == 400 and "thinkingConfig" in gen:
+                # Some endpoints reject thinking controls. Allow default thinking
+                # on the retry, reserving room so it cannot consume the transcript.
+                gen.pop("thinkingConfig")
+                gen["maxOutputTokens"] = output_budget(256, None)
+                retried = True
+                continue
+            break
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
@@ -213,7 +228,10 @@ class GeminiTranscription:
             for part in cand.get("content", {}).get("parts", [])
             if part.get("text") and not part.get("thought")
         ]
-        return "".join(parts).strip()
+        text = "".join(parts).strip()
+        if retried and text:
+            self.thinking = None
+        return text
 
 
 class LocalURLError(ValueError):

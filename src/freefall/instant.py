@@ -239,6 +239,22 @@ def match(
     if not s:
         return None
     low = s.lower()
+    # Exact phrases only, in an app where these shortcuts have the intended
+    # meaning. Compound document tasks stay with the planner. These ordinary
+    # key commands still pass through the same safety gate and native ACKs.
+    if (
+        resolve_platform(platform) == "macos"
+        and isinstance(app, str)
+        and app.strip().casefold()
+        in {
+            "textedit",
+            "com.apple.textedit",
+        }
+    ):
+        if low in {"new text document", "create a new text document"}:
+            return Intent("press", keys=("cmd", "n"))
+        if low in {"save this document", "save the document", "save document"}:
+            return Intent("press", keys=("cmd", "s"))
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
     # ("press\tcmd+t"), which must not send the command to the model (#422).
