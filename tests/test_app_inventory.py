@@ -36,10 +36,16 @@ def test_non_macos_remains_disabled(monkeypatch):
 
 
 def test_one_level_inventory_and_allowlisted_metadata(tmp_path, enabled):
-    app(tmp_path, "Microsoft Word", {
-        "CFBundleDisplayName": "Word", "CFBundleName": "Microsoft Word",
-        "CFBundleIdentifier": "com.microsoft.Word", "Secret": "never read into result",
-    })
+    app(
+        tmp_path,
+        "Microsoft Word",
+        {
+            "CFBundleDisplayName": "Word",
+            "CFBundleName": "Microsoft Word",
+            "CFBundleIdentifier": "com.microsoft.Word",
+            "Secret": "never read into result",
+        },
+    )
     app(tmp_path / "Nested", "Hidden")
     (tmp_path / "Not An App").mkdir()
     records = ai.inventory([tmp_path])
@@ -73,9 +79,15 @@ def test_hint_and_apps_are_bounded_and_do_not_send_paths(tmp_path, enabled, monk
 
 
 def test_names_are_single_line_and_non_string_fields_ignored(tmp_path, enabled):
-    app(tmp_path, "Ordinary", {"CFBundleDisplayName": "alias\nwith\x01control",
-                              "CFBundleName": {"bad": "value"},
-                              "CFBundleIdentifier": ["bad"]})
+    app(
+        tmp_path,
+        "Ordinary",
+        {
+            "CFBundleDisplayName": "alias\nwith\x01control",
+            "CFBundleName": {"bad": "value"},
+            "CFBundleIdentifier": ["bad"],
+        },
+    )
     record = ai.inventory([tmp_path])[0]
     assert record["aliases"] == ["Ordinary", "aliaswithcontrol"]
     assert record["bundle_id"] == ""

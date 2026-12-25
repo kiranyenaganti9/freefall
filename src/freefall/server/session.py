@@ -857,7 +857,9 @@ class Session:
                     "escape": "Stopped by the stop shortcut.",
                 }.get(scope, "Stopped by the computer-control client.")
                 if self.telemetry:
-                    self.telemetry.event("input_takeover", scope=scope if scope in ("user-input", "escape") else "other")
+                    self.telemetry.event(
+                        "input_takeover", scope=scope if scope in ("user-input", "escape") else "other"
+                    )
                 await self.stop(reason=reason)
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
@@ -1136,17 +1138,23 @@ class Session:
         # An active task gets only the companion label, keeping drawings out
         # of the screen on which it is planning its actions.
         if self.current is None:
-            await self.emit("ink.draw", shape="text", params=dict(x=24,y=90,w=650,h=180,text=message), ttl_ms=12000)
+            await self.emit("ink.draw", shape="text", params=dict(x=24, y=90, w=650, h=180, text=message), ttl_ms=12000)
         else:
             await self.label(message[:40])
         if self.telemetry:
             self.telemetry.event("local_command", command=kind)
         return dict(handled=True, command=kind, text=message, receipt=result)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, instant_only=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        if type(instant_only) is not bool:
+            raise ValueError("instant_only must be a boolean")
+        if instant_only and (
+            provider is not None or decider is not None or key is not None or self.cfg.decider != "local"
+        ):
+            raise ValueError("Instant-only execution requires the local safety checker and no planner override")
         if key is None and provider is None and decider is None:
             if (quick := await self.quick_command(text)) is not None:
                 return quick
@@ -1177,6 +1185,8 @@ class Session:
                     # "type hunter2": the task title holds the value; it is stored as its length.
                     remember_typed(intent.text)
                 return self.start_instant(text, intent, mode, decider, user=user)
+        if instant_only:
+            raise ValueError("No supported instant command for the current app; no model was called")
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
@@ -1314,8 +1324,10 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
-            terminal = (result.summary or "Task completed.") if result.status in ("done", "asked") else failure_message(result)
-            self.last_receipt = quick_commands.receipt(t.id, result, self.clock.now()-receipt_started)
+            terminal = (
+                (result.summary or "Task completed.") if result.status in ("done", "asked") else failure_message(result)
+            )
+            self.last_receipt = quick_commands.receipt(t.id, result, self.clock.now() - receipt_started)
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -1500,10 +1512,15 @@ class Session:
         finally:
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
-            self.last_receipt = dict(task_id=t.id,outcome="completed" if status=="done" else status,
+            self.last_receipt = dict(
+                task_id=t.id,
+                outcome="completed" if status == "done" else status,
                 summary=terminal[:600],
-                seconds=round(self.clock.now()-receipt_started,1),planning_rounds=0,
-                commands=len(b.timings) if b else 0,verification="client_acknowledged" if status=="done" else "not_completed")
+                seconds=round(self.clock.now() - receipt_started, 1),
+                planning_rounds=0,
+                commands=len(b.timings) if b else 0,
+                verification="client_acknowledged" if status == "done" else "not_completed",
+            )
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
@@ -1759,7 +1776,9 @@ class Session:
             self.fresh_after = self.clock.now()
             if self.current and self.job and not self.job.done():
                 self.tasks.note(reason, self.current)
-                self.last_receipt = dict(task_id=self.current,outcome="stopped",summary=reason,verification="not_completed")
+                self.last_receipt = dict(
+                    task_id=self.current, outcome="stopped", summary=reason, verification="not_completed"
+                )
             for job in (self.transcription, self.job):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()

@@ -33,9 +33,7 @@ def standard_directories() -> tuple[Path, ...]:
 def _text(value, limit=120) -> str:
     if not isinstance(value, str):
         return ""
-    return " ".join(
-        "".join(c for c in value if not unicodedata.category(c).startswith("C")).split()
-    )[:limit]
+    return " ".join("".join(c for c in value if not unicodedata.category(c).startswith("C")).split())[:limit]
 
 
 def inventory(directories: Iterable[Path] | None = None) -> list[dict]:
@@ -73,7 +71,15 @@ def inventory(directories: Iterable[Path] | None = None) -> list[dict]:
                     parsed = plistlib.loads(info_path.read_bytes())
                     if isinstance(parsed, dict):
                         info = parsed
-            except (OSError, ValueError, TypeError, RuntimeError, OverflowError, ExpatError, plistlib.InvalidFileException):
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+                OverflowError,
+                ExpatError,
+                plistlib.InvalidFileException,
+            ):
                 pass
             filename = _text(app.stem)
             display = _text(info.get("CFBundleDisplayName"))
@@ -82,12 +88,14 @@ def inventory(directories: Iterable[Path] | None = None) -> list[dict]:
             if not name:
                 continue
             aliases = list(dict.fromkeys(x for x in (filename, display, bundle_name) if x))
-            records.append({
-                "name": name,
-                "aliases": aliases,
-                "bundle_id": _text(info.get("CFBundleIdentifier"), 255),
-                "path": path,
-            })
+            records.append(
+                {
+                    "name": name,
+                    "aliases": aliases,
+                    "bundle_id": _text(info.get("CFBundleIdentifier"), 255),
+                    "path": path,
+                }
+            )
             if len(records) >= MAX_APPS:
                 break
         if len(records) >= MAX_APPS:
